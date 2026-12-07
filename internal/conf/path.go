@@ -856,10 +856,6 @@ func (pconf *Path) validate(
 			return fmt.Errorf("'alwaysAvailable' cannot be used in a path with a regular expression (or path 'all_others')")
 		}
 
-		if pconf.SourceOnDemand {
-			return fmt.Errorf("'sourceOnDemand' is not compatible with 'alwaysAvailable'")
-		}
-
 		if pconf.RunOnDemand != "" || pconf.RunOnUnDemand != "" {
 			return fmt.Errorf("'runOnDemand' and 'runOnUnDemand' cannot be used with 'alwaysAvailable'")
 		}

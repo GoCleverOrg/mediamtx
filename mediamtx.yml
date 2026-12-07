@@ -531,6 +531,10 @@ pathDefaults:
   # Default path settings -> Always available
 
   # Enable always-available mode, in which an offline segment is played on repeat when the stream is not available.
+  # With a static source pulled on demand (sourceOnDemand), readers attach at once and start the source;
+  # when the source ends while readers are attached, they keep reading the offline segment and the
+  # source is started again; it is closed after sourceOnDemandCloseAfter once the last reader leaves.
+  # Medias of a source after those of alwaysAvailableTracks (a camera's metadata track, for instance) are ignored.
   alwaysAvailable: false
   # Tracks of the default offline segment.
   alwaysAvailableTracks: []

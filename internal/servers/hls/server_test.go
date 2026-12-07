@@ -88,7 +88,9 @@ func (pm *dummyPathManager) AddReader(req defs.PathAddReaderReq) (*defs.PathAddR
 	return pm.addReaderImpl(req)
 }
 
-type dummyPath struct{}
+type dummyPath struct {
+	removeReaderImpl func(req defs.PathRemoveReaderReq)
+}
 
 func (pa *dummyPath) Name() string {
 	return "teststream"
@@ -105,7 +107,10 @@ func (pa *dummyPath) ExternalCmdEnv() externalcmd.Environment {
 func (pa *dummyPath) RemovePublisher(_ defs.PathRemovePublisherReq) {
 }
 
-func (pa *dummyPath) RemoveReader(_ defs.PathRemoveReaderReq) {
+func (pa *dummyPath) RemoveReader(req defs.PathRemoveReaderReq) {
+	if pa.removeReaderImpl != nil {
+		pa.removeReaderImpl(req)
+	}
 }
 
 func TestServerPreflightRequest(t *testing.T) {
@@ -361,6 +366,15 @@ func TestServerSessionSecretAfterMuxerClose(t *testing.T) {
 	err := strm.Initialize()
 	require.NoError(t, err)
 
+	sessionReaderRemoved := make(chan struct{})
+	pa := &dummyPath{
+		removeReaderImpl: func(req defs.PathRemoveReaderReq) {
+			if _, ok := req.Author.(*session); ok {
+				close(sessionReaderRemoved)
+			}
+		},
+	}
+
 	s := &Server{
 		Address:         "127.0.0.1:8888",
 		Variant:         conf.HLSVariant(gohlslib.MuxerVariantMPEGTS),
@@ -372,7 +386,7 @@ func TestServerSessionSecretAfterMuxerClose(t *testing.T) {
 		WriteTimeout:    conf.Duration(10 * time.Second),
 		PathManager: &dummyPathManager{
 			addReaderImpl: func(_ defs.PathAddReaderReq) (*defs.PathAddReaderRes, error) {
-				return &defs.PathAddReaderRes{Path: &dummyPath{}, Stream: strm, AuthRes: &auth.Result{}}, nil
+				return &defs.PathAddReaderRes{Path: pa, Stream: strm, AuthRes: &auth.Result{}}, nil
 			},
 		},
 		Parent: test.NilLogger,
@@ -406,7 +420,12 @@ func TestServerSessionSecretAfterMuxerClose(t *testing.T) {
 	require.NotNil(t, mi)
 	mx.Close()
 	<-mi.ctx.Done()
-	time.Sleep(100 * time.Millisecond)
+
+	select {
+	case <-sessionReaderRemoved:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session is still a reader of the path after the muxer was closed")
+	}
 
 	s.sessionsMutex.RLock()
 	currentSession := s.sessionsBySecret[sx.secret]
@@ -880,6 +899,76 @@ func TestAuthQueryPreservedAcrossRedirect(t *testing.T) {
 
 	require.Equal(t, http.StatusFound, res.StatusCode)
 	require.Equal(t, "/stream/index.m3u8?cookieCheck=1&jwt=mytoken", res.Header.Get("Location"))
+}
+
+func TestCredentialsInRequestSkipCookieCheck(t *testing.T) {
+	s := &Server{
+		Address:         "127.0.0.1:8888",
+		AlwaysRemux:     true,
+		Variant:         conf.HLSVariant(gohlslib.MuxerVariantMPEGTS),
+		SegmentCount:    7,
+		SegmentDuration: conf.Duration(1 * time.Second),
+		PartDuration:    conf.Duration(200 * time.Millisecond),
+		SegmentMaxSize:  50 * 1024 * 1024,
+		ReadTimeout:     conf.Duration(10 * time.Second),
+		WriteTimeout:    conf.Duration(10 * time.Second),
+		PathManager: &dummyPathManager{
+			addReaderImpl: func(req defs.PathAddReaderReq) (*defs.PathAddReaderRes, error) {
+				require.Equal(t, "myuser", req.AccessRequest.Credentials.User)
+				return nil, &auth.Error{AskCredentials: true, Wrapped: fmt.Errorf("auth error")}
+			},
+		},
+		Parent: test.NilLogger,
+	}
+	err := s.Initialize()
+	require.NoError(t, err)
+	defer s.Close()
+
+	client := &http.Client{
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	req, err := http.NewRequest(http.MethodGet, "http://myuser:mypass@127.0.0.1:8888/stream/index.m3u8", nil)
+	require.NoError(t, err)
+
+	res, err := client.Do(req)
+	require.NoError(t, err)
+	defer res.Body.Close()
+
+	require.Equal(t, http.StatusUnauthorized, res.StatusCode)
+	require.Empty(t, res.Header.Get("Location"))
+}
+
+func TestGapSegmentIsEmpty(t *testing.T) {
+	s := &Server{
+		Address:         "127.0.0.1:8888",
+		AlwaysRemux:     true,
+		Variant:         conf.HLSVariant(gohlslib.MuxerVariantLowLatency),
+		SegmentCount:    7,
+		SegmentDuration: conf.Duration(1 * time.Second),
+		PartDuration:    conf.Duration(200 * time.Millisecond),
+		SegmentMaxSize:  50 * 1024 * 1024,
+		ReadTimeout:     conf.Duration(10 * time.Second),
+		WriteTimeout:    conf.Duration(10 * time.Second),
+		PathManager:     &dummyPathManager{},
+		Parent:          test.NilLogger,
+	}
+	err := s.Initialize()
+	require.NoError(t, err)
+	defer s.Close()
+
+	res, err := http.Get("http://127.0.0.1:8888/stream/gap.mp4")
+	require.NoError(t, err)
+	defer res.Body.Close()
+
+	require.Equal(t, http.StatusOK, res.StatusCode)
+	require.Equal(t, "video/mp4", res.Header.Get("Content-Type"))
+
+	byts, err := io.ReadAll(res.Body)
+	require.NoError(t, err)
+	require.Empty(t, byts)
 }
 
 func TestServerNoSupportedCodecs(t *testing.T) {

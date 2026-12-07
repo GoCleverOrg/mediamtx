@@ -31,7 +31,7 @@ func formatLPCMConfig(f *format.LPCM) string {
 }
 
 func mediasAreCompatible(medias1 []*description.Media, medias2 []*description.Media) error {
-	if len(medias1) != len(medias2) {
+	if len(medias1) > len(medias2) {
 		return fmt.Errorf("wants to publish %v, but stream expects %v",
 			formatlabel.MediasToLabels(medias2), formatlabel.MediasToLabels(medias1))
 	}
@@ -146,6 +146,9 @@ func (ss *SubStream) Initialize() error {
 	ss.medias = make(map[*description.Media]*subStreamMedia)
 
 	for i, inMedia := range ss.InDesc.Medias {
+		if i >= len(ss.Stream.OrigDesc.Medias) {
+			break
+		}
 		origMedia := ss.Stream.OrigDesc.Medias[i]
 
 		ssm := &subStreamMedia{
@@ -208,7 +211,10 @@ func (ss *SubStream) WriteUnit(inMedia *description.Media, inFormat format.Forma
 		})
 	}
 
-	ssm := ss.medias[inMedia]
+	ssm, ok := ss.medias[inMedia]
+	if !ok {
+		return
+	}
 	ssf := ssm.formats[inFormat]
 
 	ssf.writeUnit(u)

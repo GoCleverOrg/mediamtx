@@ -195,6 +195,12 @@ func (s *httpServer) onRequest(ctx *gin.Context) {
 		contentTyp = index
 	}
 
+	if contentTyp == segment && fname == "gap.mp4" {
+		ctx.Header("Content-Type", "video/mp4")
+		ctx.Writer.WriteHeader(http.StatusOK)
+		return
+	}
+
 	if contentTyp == index {
 		creds := &auth.Credentials{}
 		creds.FromHTTP(ctx.Request)
@@ -251,7 +257,7 @@ func (s *httpServer) onRequest(ctx *gin.Context) {
 		}
 
 	case contentTyp == multivariantPlaylist:
-		if q.Get("cookieCheck") != "1" {
+		if q.Get("cookieCheck") != "1" && ctx.Request.Header.Get("Authorization") == "" {
 			// Use exclusively partitioned cookies, which are not shared between different pages/domains.
 			// Unfortunately they are available on HTTPS only. In case of HTTP, fall back to query parameters,
 			// which are still not shared between different pages/domains but are visible in the URL.

@@ -421,13 +421,23 @@ func (pa *path) doOnDemandStaticSourceReadyTimer() {
 	pa.readerAddRequestsOnHold = nil
 
 	pa.onDemandStaticSourceStop("timed out")
+
+	if pa.conf.AlwaysAvailable && len(pa.readers) != 0 {
+		pa.onDemandStaticSourceStart("")
+	}
 }
 
 func (pa *path) doOnDemandStaticSourceCloseTimer() {
 	if pa.conf.AlwaysAvailable {
-		panic("should not happen")
+		pa.setOffline()
+
+		err := pa.stream.StartOfflineSubStream()
+		if err != nil {
+			panic("should not happen")
+		}
+	} else {
+		pa.setNotAvailable()
 	}
-	pa.setNotAvailable()
 	pa.onDemandStaticSourceStop("not needed by anyone")
 }
 
@@ -511,7 +521,11 @@ func (pa *path) doSourceStaticSetReady(req defs.PathSourceStaticSetReadyReq) {
 	if pa.conf.HasOnDemandStaticSource() {
 		pa.onDemandStaticSourceReadyTimer.Stop()
 		pa.onDemandStaticSourceReadyTimer = emptyTimer()
-		pa.onDemandStaticSourceScheduleClose()
+		if pa.conf.AlwaysAvailable && len(pa.readers) != 0 {
+			pa.onDemandStaticSourceState = pathOnDemandStateReady
+		} else {
+			pa.onDemandStaticSourceScheduleClose()
+		}
 	}
 
 	pa.consumeOnHoldRequests()
@@ -537,6 +551,10 @@ func (pa *path) doSourceStaticSetNotReady(req defs.PathSourceStaticSetNotReadyRe
 
 	if pa.conf.HasOnDemandStaticSource() && pa.onDemandStaticSourceState != pathOnDemandStateInitial {
 		pa.onDemandStaticSourceStop("an error occurred")
+
+		if pa.conf.AlwaysAvailable && len(pa.readers) != 0 {
+			pa.onDemandStaticSourceStart("")
+		}
 	}
 }
 
@@ -1107,7 +1125,9 @@ func (pa *path) addReaderPost(req defs.PathAddReaderReq) {
 	pa.readers[req.Author] = struct{}{}
 
 	if pa.conf.HasOnDemandStaticSource() {
-		if pa.onDemandStaticSourceState == pathOnDemandStateClosing {
+		if pa.conf.AlwaysAvailable && pa.onDemandStaticSourceState == pathOnDemandStateInitial {
+			pa.onDemandStaticSourceStart(req.AccessRequest.Query)
+		} else if pa.onDemandStaticSourceState == pathOnDemandStateClosing {
 			pa.onDemandStaticSourceState = pathOnDemandStateReady
 			pa.onDemandStaticSourceCloseTimer.Stop()
 			pa.onDemandStaticSourceCloseTimer = emptyTimer()
