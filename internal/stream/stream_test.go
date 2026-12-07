@@ -174,6 +174,68 @@ func TestStreamSkipOutboundBytes(t *testing.T) {
 	require.Equal(t, uint64(0), strm.OutboundBytes())
 }
 
+func TestStreamAlwaysAvailableOfflineInboundBytes(t *testing.T) {
+	strm := &Stream{
+		AlwaysAvailable:       true,
+		AlwaysAvailableTracks: []conf.AlwaysAvailableTrack{{Codec: conf.CodecH264}},
+		WriteQueueSize:        512,
+		RTPMaxPayloadSize:     1450,
+		ReplaceNTP:            true,
+		Parent:                &nilLogger{},
+	}
+	err := strm.Initialize()
+	require.NoError(t, err)
+	defer strm.Close()
+
+	r := &Reader{
+		Parent: &nilLogger{},
+	}
+
+	recv := make(chan struct{}, 1)
+
+	r.OnData(strm.OrigDesc.Medias[0], strm.OrigDesc.Medias[0].Formats[0], func(u *unit.Unit) error {
+		if !u.NilPayload() {
+			select {
+			case recv <- struct{}{}:
+			default:
+			}
+		}
+		return nil
+	})
+
+	strm.AddReader(r)
+	defer strm.RemoveReader(r)
+
+	<-recv
+	<-recv
+
+	require.Equal(t, uint64(0), strm.InboundBytes())
+	require.NotEqual(t, uint64(0), strm.OutboundBytes())
+
+	desc := &description.Session{
+		Medias: []*description.Media{{
+			Type:    description.MediaTypeVideo,
+			Formats: []format.Format{&format.H264{PayloadTyp: 96, PacketizationMode: 1}},
+		}},
+	}
+
+	subStream := &SubStream{
+		Stream: strm,
+		InDesc: desc,
+	}
+	err = subStream.Initialize()
+	require.NoError(t, err)
+
+	require.Equal(t, uint64(0), strm.InboundBytes())
+
+	subStream.WriteUnit(desc.Medias[0], desc.Medias[0].Formats[0], &unit.Unit{
+		PTS:     90000,
+		Payload: unit.PayloadH264{{5, 1}},
+	})
+
+	require.NotEqual(t, uint64(0), strm.InboundBytes())
+}
+
 func TestStreamResizeOversizedRTPPackets(t *testing.T) {
 	desc := &description.Session{Medias: []*description.Media{
 		{
