@@ -1,0 +1,163 @@
+From 9181f0dcfa45e25bc11c4bd1b9f1bdebf853ae7e Mon Sep 17 00:00:00 2001
+From: Vasco Andrade e Silva <vasco@goclever.io>
+Date: Wed, 2 Dec 2026 15:04:53 +0000
+Subject: [PATCH] hls: release the path reader as soon as the muxer is closed
+
+Since #6240, HLS sessions are kept for up to 30 seconds after their
+muxer is closed, in order to answer 404 instead of 403. During that
+time they were still readers of the path, therefore on-demand sources
+were kept open for 30 seconds after hlsMuxerCloseAfter, regardless of
+sourceOnDemandCloseAfter.
+
+Sessions now remove themselves from the path and the stream when the
+muxer is closed, and are kept only to classify their requests.
+---
+ internal/servers/hls/server_test.go | 27 ++++++++++++++---
+ internal/servers/hls/session.go     | 46 ++++++++++++++++++-----------
+ 2 files changed, 52 insertions(+), 21 deletions(-)
+
+diff --git a/internal/servers/hls/server_test.go b/internal/servers/hls/server_test.go
+index 68c889b1..b9e67b39 100644
+--- a/internal/servers/hls/server_test.go
++++ b/internal/servers/hls/server_test.go
+@@ -88,7 +88,9 @@ func (pm *dummyPathManager) AddReader(req defs.PathAddReaderReq) (*defs.PathAddR
+ 	return pm.addReaderImpl(req)
+ }
+ 
+-type dummyPath struct{}
++type dummyPath struct {
++	removeReaderImpl func(req defs.PathRemoveReaderReq)
++}
+ 
+ func (pa *dummyPath) Name() string {
+ 	return "teststream"
+@@ -105,7 +107,10 @@ func (pa *dummyPath) ExternalCmdEnv() externalcmd.Environment {
+ func (pa *dummyPath) RemovePublisher(_ defs.PathRemovePublisherReq) {
+ }
+ 
+-func (pa *dummyPath) RemoveReader(_ defs.PathRemoveReaderReq) {
++func (pa *dummyPath) RemoveReader(req defs.PathRemoveReaderReq) {
++	if pa.removeReaderImpl != nil {
++		pa.removeReaderImpl(req)
++	}
+ }
+ 
+ func TestServerPreflightRequest(t *testing.T) {
+@@ -362,6 +367,15 @@ func TestServerSessionSecretAfterMuxerClose(t *testing.T) {
+ 	err := strm.Initialize()
+ 	require.NoError(t, err)
+ 
++	sessionReaderRemoved := make(chan struct{})
++	pa := &dummyPath{
++		removeReaderImpl: func(req defs.PathRemoveReaderReq) {
++			if _, ok := req.Author.(*session); ok {
++				close(sessionReaderRemoved)
++			}
++		},
++	}
++
+ 	s := &Server{
+ 		Address:         "127.0.0.1:8888",
+ 		Variant:         conf.HLSVariant(gohlslib.MuxerVariantMPEGTS),
+@@ -373,7 +387,7 @@ func TestServerSessionSecretAfterMuxerClose(t *testing.T) {
+ 		WriteTimeout:    conf.Duration(10 * time.Second),
+ 		PathManager: &dummyPathManager{
+ 			addReaderImpl: func(_ defs.PathAddReaderReq) (*defs.PathAddReaderRes, error) {
+-				return &defs.PathAddReaderRes{Path: &dummyPath{}, Stream: strm, AuthRes: &auth.Result{}}, nil
++				return &defs.PathAddReaderRes{Path: pa, Stream: strm, AuthRes: &auth.Result{}}, nil
+ 			},
+ 		},
+ 		Parent: test.NilLogger,
+@@ -407,7 +421,12 @@ func TestServerSessionSecretAfterMuxerClose(t *testing.T) {
+ 	require.NotNil(t, mi)
+ 	mx.Close()
+ 	<-mi.ctx.Done()
+-	time.Sleep(100 * time.Millisecond)
++
++	select {
++	case <-sessionReaderRemoved:
++	case <-time.After(2 * time.Second):
++		t.Fatal("session is still a reader of the path after the muxer was closed")
++	}
+ 
+ 	s.sessionsMutex.RLock()
+ 	currentSession := s.sessionsBySecret[sx.secret]
+diff --git a/internal/servers/hls/session.go b/internal/servers/hls/session.go
+index 44b9b486..065af85c 100644
+--- a/internal/servers/hls/session.go
++++ b/internal/servers/hls/session.go
+@@ -31,6 +31,8 @@ const (
+ 	sessionInactivityCheckPeriod = sessionCloseAfterInactivity / 3
+ )
+ 
++var errMuxerInstanceClosed = errors.New("muxer instance closed")
++
+ type sessionServer interface {
+ 	logger.Writer
+ 	getOrCreateMuxer(string, *session, bool) (*muxer, error)
+@@ -132,7 +134,11 @@ func (s *session) runInner() error {
+ 	})
+ 
+ 	errGroup.Go(func() error {
+-		return s.runInner2(errGroupCtx, errGroup)
++		err := s.runInner2(errGroupCtx, errGroup)
++		if s.isCDN || !errors.Is(err, errMuxerInstanceClosed) {
++			return err
++		}
++		return s.runAfterMuxerClose(errGroupCtx)
+ 	})
+ 
+ 	return errGroup.Wait()
+@@ -248,27 +254,33 @@ func (s *session) runInner2(errGroupCtx context.Context, errGroup *errgroup.Grou
+ 			activityCheckTimer = time.NewTimer(sessionInactivityCheckPeriod)
+ 
+ 		case <-muxerInstance.ctx.Done():
+-			if s.isCDN {
+-				return fmt.Errorf("muxer instance closed")
+-			}
++			return errMuxerInstanceClosed
++		}
++	}
++}
+ 
+-			absoluteEndTimer := time.NewTimer(sessionCloseAfterInactivity)
+-			defer absoluteEndTimer.Stop()
++func (s *session) runAfterMuxerClose(ctx context.Context) error {
++	activityCheckTimer := time.NewTimer(sessionInactivityCheckPeriod)
++	defer func() {
++		activityCheckTimer.Stop()
++	}()
+ 
+-			for {
+-				select {
+-				case <-errGroupCtx.Done():
+-					return fmt.Errorf("terminated")
++	absoluteEndTimer := time.NewTimer(sessionCloseAfterInactivity)
++	defer absoluteEndTimer.Stop()
+ 
+-				case <-activityCheckTimer.C:
+-					if time.Since(time.Unix(0, s.lastRequestTime.Load())) > sessionCloseAfterInactivity {
+-						return fmt.Errorf("inactive")
+-					}
++	for {
++		select {
++		case <-ctx.Done():
++			return fmt.Errorf("terminated")
+ 
+-				case <-absoluteEndTimer.C:
+-					return fmt.Errorf("muxer instance closed")
+-				}
++		case <-activityCheckTimer.C:
++			if time.Since(time.Unix(0, s.lastRequestTime.Load())) > sessionCloseAfterInactivity {
++				return fmt.Errorf("inactive")
+ 			}
++			activityCheckTimer = time.NewTimer(sessionInactivityCheckPeriod)
++
++		case <-absoluteEndTimer.C:
++			return errMuxerInstanceClosed
+ 		}
+ 	}
+ }
+-- 
+2.54.0 (Apple Git-157)
+
