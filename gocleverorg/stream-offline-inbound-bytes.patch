@@ -1,0 +1,206 @@
+From c7e48a94d4d6c6ec2674b1080ddcbafb72e8135d Mon Sep 17 00:00:00 2001
+From: Vasco Andrade e Silva <vasco@goclever.io>
+Date: Mon, 7 Dec 2026 07:30:50 +0000
+Subject: [PATCH] stream: do not count the offline sub stream in inbound bytes
+
+When alwaysAvailable is enabled, the units generated from
+alwaysAvailableFile (or from the built-in offline tracks) were added to
+inboundBytes, so a path whose source was frozen or gone kept reporting
+growing inboundBytes and could not be told apart from a path whose
+source was flowing. inboundBytes now only counts units written by the
+publisher or by the static source.
+---
+ internal/stream/offline_sub_stream.go |  7 +--
+ internal/stream/stream_test.go        | 62 +++++++++++++++++++++++++++
+ internal/stream/sub_stream.go         | 14 +++---
+ internal/stream/sub_stream_format.go  | 11 +++--
+ internal/stream/sub_stream_media.go   | 14 +++---
+ 5 files changed, 89 insertions(+), 19 deletions(-)
+
+diff --git a/internal/stream/offline_sub_stream.go b/internal/stream/offline_sub_stream.go
+index 003e1bd7..9728083f 100644
+--- a/internal/stream/offline_sub_stream.go
++++ b/internal/stream/offline_sub_stream.go
+@@ -24,9 +24,10 @@ type offlineSubStream struct {
+ 
+ func (o *offlineSubStream) initialize() error {
+ 	o.subStream = &SubStream{
+-		Stream:        o.stream,
+-		InDesc:        o.stream.offlineDesc,
+-		UseRTPPackets: false,
++		Stream:           o.stream,
++		InDesc:           o.stream.offlineDesc,
++		UseRTPPackets:    false,
++		SkipInboundBytes: true,
+ 	}
+ 	err := o.subStream.Initialize()
+ 	if err != nil {
+diff --git a/internal/stream/stream_test.go b/internal/stream/stream_test.go
+index b31849c8..ea9c226d 100644
+--- a/internal/stream/stream_test.go
++++ b/internal/stream/stream_test.go
+@@ -174,6 +174,68 @@ func TestStreamSkipOutboundBytes(t *testing.T) {
+ 	require.Equal(t, uint64(0), strm.OutboundBytes())
+ }
+ 
++func TestStreamAlwaysAvailableOfflineInboundBytes(t *testing.T) {
++	strm := &Stream{
++		AlwaysAvailable:       true,
++		AlwaysAvailableTracks: []conf.AlwaysAvailableTrack{{Codec: conf.CodecH264}},
++		WriteQueueSize:        512,
++		RTPMaxPayloadSize:     1450,
++		ReplaceNTP:            true,
++		Parent:                &nilLogger{},
++	}
++	err := strm.Initialize()
++	require.NoError(t, err)
++	defer strm.Close()
++
++	r := &Reader{
++		Parent: &nilLogger{},
++	}
++
++	recv := make(chan struct{}, 1)
++
++	r.OnData(strm.OrigDesc.Medias[0], strm.OrigDesc.Medias[0].Formats[0], func(u *unit.Unit) error {
++		if !u.NilPayload() {
++			select {
++			case recv <- struct{}{}:
++			default:
++			}
++		}
++		return nil
++	})
++
++	strm.AddReader(r)
++	defer strm.RemoveReader(r)
++
++	<-recv
++	<-recv
++
++	require.Equal(t, uint64(0), strm.InboundBytes())
++	require.NotEqual(t, uint64(0), strm.OutboundBytes())
++
++	desc := &description.Session{
++		Medias: []*description.Media{{
++			Type:    description.MediaTypeVideo,
++			Formats: []format.Format{&format.H264{PayloadTyp: 96, PacketizationMode: 1}},
++		}},
++	}
++
++	subStream := &SubStream{
++		Stream: strm,
++		InDesc: desc,
++	}
++	err = subStream.Initialize()
++	require.NoError(t, err)
++
++	require.Equal(t, uint64(0), strm.InboundBytes())
++
++	subStream.WriteUnit(desc.Medias[0], desc.Medias[0].Formats[0], &unit.Unit{
++		PTS:     90000,
++		Payload: unit.PayloadH264{{5, 1}},
++	})
++
++	require.NotEqual(t, uint64(0), strm.InboundBytes())
++}
++
+ func TestStreamResizeOversizedRTPPackets(t *testing.T) {
+ 	desc := &description.Session{Medias: []*description.Media{
+ 		{
+diff --git a/internal/stream/sub_stream.go b/internal/stream/sub_stream.go
+index b1b53b16..0226948d 100644
+--- a/internal/stream/sub_stream.go
++++ b/internal/stream/sub_stream.go
+@@ -109,9 +109,10 @@ func lastStreamTime(medias map[*description.Media]*streamMedia) (time.Duration,
+ 
+ // SubStream is a Stream without interruptions.
+ type SubStream struct {
+-	Stream        *Stream
+-	InDesc        *description.Session
+-	UseRTPPackets bool
++	Stream           *Stream
++	InDesc           *description.Session
++	UseRTPPackets    bool
++	SkipInboundBytes bool
+ 
+ 	medias map[*description.Media]*subStreamMedia
+ 
+@@ -152,9 +153,10 @@ func (ss *SubStream) Initialize() error {
+ 		origMedia := ss.Stream.OrigDesc.Medias[i]
+ 
+ 		ssm := &subStreamMedia{
+-			inMedia:       inMedia,
+-			streamMedia:   ss.Stream.medias[origMedia],
+-			useRTPPackets: ss.UseRTPPackets,
++			inMedia:          inMedia,
++			streamMedia:      ss.Stream.medias[origMedia],
++			useRTPPackets:    ss.UseRTPPackets,
++			skipInboundBytes: ss.SkipInboundBytes,
+ 		}
+ 		err := ssm.initialize()
+ 		if err != nil {
+diff --git a/internal/stream/sub_stream_format.go b/internal/stream/sub_stream_format.go
+index 22fe70dd..4ccca50a 100644
+--- a/internal/stream/sub_stream_format.go
++++ b/internal/stream/sub_stream_format.go
+@@ -12,9 +12,10 @@ import (
+ )
+ 
+ type subStreamFormat struct {
+-	inFormat      format.Format
+-	streamFormat  *streamFormat
+-	useRTPPackets bool
++	inFormat         format.Format
++	streamFormat     *streamFormat
++	useRTPPackets    bool
++	skipInboundBytes bool
+ 
+ 	rtpDecoder rtpDecoder
+ }
+@@ -176,7 +177,9 @@ func (ssf *subStreamFormat) writeUnitInner(u *unit.Unit) error {
+ 	}
+ 
+ 	size := unitSize(u)
+-	ssf.streamFormat.inboundBytes.Add(size)
++	if !ssf.skipInboundBytes {
++		ssf.streamFormat.inboundBytes.Add(size)
++	}
+ 
+ 	ssf.streamFormat.writeRTSP(u.RTPPackets, u.NTP)
+ 
+diff --git a/internal/stream/sub_stream_media.go b/internal/stream/sub_stream_media.go
+index a46fd48c..926fd454 100644
+--- a/internal/stream/sub_stream_media.go
++++ b/internal/stream/sub_stream_media.go
+@@ -6,9 +6,10 @@ import (
+ )
+ 
+ type subStreamMedia struct {
+-	inMedia       *description.Media
+-	streamMedia   *streamMedia
+-	useRTPPackets bool
++	inMedia          *description.Media
++	streamMedia      *streamMedia
++	useRTPPackets    bool
++	skipInboundBytes bool
+ 
+ 	formats map[format.Format]*subStreamFormat
+ }
+@@ -20,9 +21,10 @@ func (ssm *subStreamMedia) initialize() error {
+ 		origFormat := ssm.streamMedia.origMedia.Formats[i]
+ 
+ 		ssf := &subStreamFormat{
+-			inFormat:      inFormat,
+-			streamFormat:  ssm.streamMedia.formats[origFormat],
+-			useRTPPackets: ssm.useRTPPackets,
++			inFormat:         inFormat,
++			streamFormat:     ssm.streamMedia.formats[origFormat],
++			useRTPPackets:    ssm.useRTPPackets,
++			skipInboundBytes: ssm.skipInboundBytes,
+ 		}
+ 		err := ssf.initialize()
+ 		if err != nil {
+-- 
+2.54.0 (Apple Git-157)
+

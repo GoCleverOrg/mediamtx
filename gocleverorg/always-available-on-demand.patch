@@ -1,0 +1,312 @@
+From b66a3180436c6151842b5e8ca33b707a5ffc3171 Mon Sep 17 00:00:00 2001
+From: Vasco Andrade e Silva <vasco@goclever.io>
+Date: Wed, 2 Dec 2026 19:55:05 +0000
+Subject: [PATCH] path: always-available paths with an on-demand static source
+
+An always-available path can now pull its static source on demand.
+Readers attach at once and start the source. When the source ends
+while readers are attached, they keep the stream (the offline segment
+plays) and the source is started again at once, so a reader never has
+to reconnect because its upstream restarted. The source is closed after
+sourceOnDemandCloseAfter once the last reader leaves, and the path then
+plays the offline segment to nobody.
+
+Medias of a source after those of the always-available tracks (a
+camera's ONVIF metadata track, for instance) are ignored instead of
+refusing the source.
+---
+ internal/conf/path.go                         |   4 -
+ internal/core/path.go                         |  28 +++-
+ .../path_alwaysavailable_ondemand_test.go     | 148 ++++++++++++++++++
+ internal/stream/sub_stream.go                 |  10 +-
+ mediamtx.yml                                  |   4 +
+ 5 files changed, 184 insertions(+), 10 deletions(-)
+ create mode 100644 internal/core/path_alwaysavailable_ondemand_test.go
+
+diff --git a/internal/conf/path.go b/internal/conf/path.go
+index d80cc8a..371ba97 100644
+--- a/internal/conf/path.go
++++ b/internal/conf/path.go
+@@ -856,10 +856,6 @@ func (pconf *Path) validate(
+ 			return fmt.Errorf("'alwaysAvailable' cannot be used in a path with a regular expression (or path 'all_others')")
+ 		}
+ 
+-		if pconf.SourceOnDemand {
+-			return fmt.Errorf("'sourceOnDemand' is not compatible with 'alwaysAvailable'")
+-		}
+-
+ 		if pconf.RunOnDemand != "" || pconf.RunOnUnDemand != "" {
+ 			return fmt.Errorf("'runOnDemand' and 'runOnUnDemand' cannot be used with 'alwaysAvailable'")
+ 		}
+diff --git a/internal/core/path.go b/internal/core/path.go
+index 1fca3f9..0dd78f1 100644
+--- a/internal/core/path.go
++++ b/internal/core/path.go
+@@ -421,13 +421,23 @@ func (pa *path) doOnDemandStaticSourceReadyTimer() {
+ 	pa.readerAddRequestsOnHold = nil
+ 
+ 	pa.onDemandStaticSourceStop("timed out")
++
++	if pa.conf.AlwaysAvailable && len(pa.readers) != 0 {
++		pa.onDemandStaticSourceStart("")
++	}
+ }
+ 
+ func (pa *path) doOnDemandStaticSourceCloseTimer() {
+ 	if pa.conf.AlwaysAvailable {
+-		panic("should not happen")
++		pa.setOffline()
++
++		err := pa.stream.StartOfflineSubStream()
++		if err != nil {
++			panic("should not happen")
++		}
++	} else {
++		pa.setNotAvailable()
+ 	}
+-	pa.setNotAvailable()
+ 	pa.onDemandStaticSourceStop("not needed by anyone")
+ }
+ 
+@@ -511,7 +521,11 @@ func (pa *path) doSourceStaticSetReady(req defs.PathSourceStaticSetReadyReq) {
+ 	if pa.conf.HasOnDemandStaticSource() {
+ 		pa.onDemandStaticSourceReadyTimer.Stop()
+ 		pa.onDemandStaticSourceReadyTimer = emptyTimer()
+-		pa.onDemandStaticSourceScheduleClose()
++		if pa.conf.AlwaysAvailable && len(pa.readers) != 0 {
++			pa.onDemandStaticSourceState = pathOnDemandStateReady
++		} else {
++			pa.onDemandStaticSourceScheduleClose()
++		}
+ 	}
+ 
+ 	pa.consumeOnHoldRequests()
+@@ -537,6 +551,10 @@ func (pa *path) doSourceStaticSetNotReady(req defs.PathSourceStaticSetNotReadyRe
+ 
+ 	if pa.conf.HasOnDemandStaticSource() && pa.onDemandStaticSourceState != pathOnDemandStateInitial {
+ 		pa.onDemandStaticSourceStop("an error occurred")
++
++		if pa.conf.AlwaysAvailable && len(pa.readers) != 0 {
++			pa.onDemandStaticSourceStart("")
++		}
+ 	}
+ }
+ 
+@@ -1107,7 +1125,9 @@ func (pa *path) addReaderPost(req defs.PathAddReaderReq) {
+ 	pa.readers[req.Author] = struct{}{}
+ 
+ 	if pa.conf.HasOnDemandStaticSource() {
+-		if pa.onDemandStaticSourceState == pathOnDemandStateClosing {
++		if pa.conf.AlwaysAvailable && pa.onDemandStaticSourceState == pathOnDemandStateInitial {
++			pa.onDemandStaticSourceStart(req.AccessRequest.Query)
++		} else if pa.onDemandStaticSourceState == pathOnDemandStateClosing {
+ 			pa.onDemandStaticSourceState = pathOnDemandStateReady
+ 			pa.onDemandStaticSourceCloseTimer.Stop()
+ 			pa.onDemandStaticSourceCloseTimer = emptyTimer()
+diff --git a/internal/core/path_alwaysavailable_ondemand_test.go b/internal/core/path_alwaysavailable_ondemand_test.go
+new file mode 100644
+index 0000000..bc99ebb
+--- /dev/null
++++ b/internal/core/path_alwaysavailable_ondemand_test.go
+@@ -0,0 +1,148 @@
++package core
++
++import (
++	"bytes"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/bluenviron/gortsplib/v5"
++	"github.com/bluenviron/gortsplib/v5/pkg/base"
++	"github.com/bluenviron/gortsplib/v5/pkg/description"
++	"github.com/bluenviron/gortsplib/v5/pkg/format"
++	"github.com/pion/rtp"
++	"github.com/stretchr/testify/require"
++
++	"github.com/bluenviron/mediamtx/internal/test"
++)
++
++var upstreamMarker = []byte{0x65, 0x88, 0x84, 0x21, 0xa0, 0xde, 0xad, 0xbe, 0xef}
++
++func publishUpstream(t *testing.T) (*gortsplib.Client, chan struct{}) {
++	media := test.UniqueMediaH264()
++	c := &gortsplib.Client{}
++	err := c.StartRecording("rtsp://localhost:8555/up", &description.Session{
++		Medias: []*description.Media{media, test.UniqueMediaMPEG4Audio()},
++	})
++	require.NoError(t, err)
++
++	done := make(chan struct{})
++	go func() {
++		seq := uint16(0)
++		ts := uint32(0)
++		for {
++			select {
++			case <-done:
++				return
++			case <-time.After(40 * time.Millisecond):
++			}
++			seq++
++			ts += 3600
++			c.WritePacketRTP(media, &rtp.Packet{ //nolint:errcheck
++				Header: rtp.Header{
++					Version:        2,
++					PayloadType:    96,
++					SequenceNumber: seq,
++					Timestamp:      ts,
++					SSRC:           0x1234,
++					Marker:         true,
++				},
++				Payload: upstreamMarker,
++			})
++		}
++	}()
++
++	return c, done
++}
++
++func TestPathAlwaysAvailableOnDemandSourceHoldsReaders(t *testing.T) {
++	upstream, ok := newInstance(t, "rtspAddress: :8555\n"+
++		"rtspTransports: [tcp]\n"+
++		"rtmp: no\nhls: no\nwebrtc: no\nsrt: no\nmoq: no\napi: no\nmetrics: no\n"+
++		"paths:\n"+
++		"  up:\n")
++	require.Equal(t, true, ok)
++	defer upstream.Close()
++
++	p, ok := newInstance(t, "rtspTransports: [tcp]\n"+
++		"rtmp: no\nhls: no\nwebrtc: no\nsrt: no\nmoq: no\n"+
++		"paths:\n"+
++		"  test:\n"+
++		"    source: rtsp://localhost:8555/up\n"+
++		"    rtspTransport: tcp\n"+
++		"    sourceOnDemand: yes\n"+
++		"    sourceOnDemandCloseAfter: 0s\n"+
++		"    alwaysAvailable: yes\n"+
++		"    alwaysAvailableTracks:\n"+
++		"    - codec: H264\n")
++	require.Equal(t, true, ok)
++	defer p.Close()
++
++	publisher, stop := publishUpstream(t)
++
++	var fromSource atomic.Int64
++	var any atomic.Int64
++
++	tcp := gortsplib.ProtocolTCP
++	u, err := base.ParseURL("rtsp://localhost:8554/test")
++	require.NoError(t, err)
++	reader := gortsplib.Client{Scheme: u.Scheme, Host: u.Host, Protocol: &tcp}
++	err = reader.Start()
++	require.NoError(t, err)
++	defer reader.Close()
++
++	desc, _, err := reader.Describe(u)
++	require.NoError(t, err)
++	err = reader.SetupAll(desc.BaseURL, desc.Medias)
++	require.NoError(t, err)
++
++	var forma *format.H264
++	medi := desc.FindFormat(&forma)
++	require.NotNil(t, medi)
++	reader.OnPacketRTP(medi, forma, func(pkt *rtp.Packet) {
++		any.Add(1)
++		if bytes.Contains(pkt.Payload, upstreamMarker[1:]) {
++			fromSource.Add(1)
++		}
++	})
++	_, err = reader.Play(nil)
++	require.NoError(t, err)
++
++	readerEnded := make(chan error, 1)
++	go func() { readerEnded <- reader.Wait() }()
++
++	waitFor := func(what string, cond func() bool) {
++		t.Helper()
++		deadline := time.Now().Add(15 * time.Second)
++		for !cond() {
++			if time.Now().After(deadline) {
++				t.Fatalf("timed out waiting for %s", what)
++			}
++			select {
++			case err := <-readerEnded:
++				t.Fatalf("the reader ended: %v", err)
++			case <-time.After(50 * time.Millisecond):
++			}
++		}
++	}
++
++	waitFor("the on-demand source", func() bool { return fromSource.Load() > 5 })
++
++	close(stop)
++	publisher.Close()
++	before := fromSource.Load()
++	offline := any.Load()
++	waitFor("the offline segment while the source is gone", func() bool { return any.Load() > offline+5 })
++
++	publisher, stop = publishUpstream(t)
++	defer publisher.Close()
++	defer close(stop)
++
++	waitFor("the restarted source, with the reader held", func() bool { return fromSource.Load() > before+5 })
++
++	select {
++	case err := <-readerEnded:
++		t.Fatalf("the reader ended: %v", err)
++	default:
++	}
++}
+diff --git a/internal/stream/sub_stream.go b/internal/stream/sub_stream.go
+index 87563f5..b1b53b1 100644
+--- a/internal/stream/sub_stream.go
++++ b/internal/stream/sub_stream.go
+@@ -31,7 +31,7 @@ func formatLPCMConfig(f *format.LPCM) string {
+ }
+ 
+ func mediasAreCompatible(medias1 []*description.Media, medias2 []*description.Media) error {
+-	if len(medias1) != len(medias2) {
++	if len(medias1) > len(medias2) {
+ 		return fmt.Errorf("wants to publish %v, but stream expects %v",
+ 			formatlabel.MediasToLabels(medias2), formatlabel.MediasToLabels(medias1))
+ 	}
+@@ -146,6 +146,9 @@ func (ss *SubStream) Initialize() error {
+ 	ss.medias = make(map[*description.Media]*subStreamMedia)
+ 
+ 	for i, inMedia := range ss.InDesc.Medias {
++		if i >= len(ss.Stream.OrigDesc.Medias) {
++			break
++		}
+ 		origMedia := ss.Stream.OrigDesc.Medias[i]
+ 
+ 		ssm := &subStreamMedia{
+@@ -208,7 +211,10 @@ func (ss *SubStream) WriteUnit(inMedia *description.Media, inFormat format.Forma
+ 		})
+ 	}
+ 
+-	ssm := ss.medias[inMedia]
++	ssm, ok := ss.medias[inMedia]
++	if !ok {
++		return
++	}
+ 	ssf := ssm.formats[inFormat]
+ 
+ 	ssf.writeUnit(u)
+diff --git a/mediamtx.yml b/mediamtx.yml
+index 1291838..466d517 100644
+--- a/mediamtx.yml
++++ b/mediamtx.yml
+@@ -531,6 +531,10 @@ pathDefaults:
+   # Default path settings -> Always available
+ 
+   # Enable always-available mode, in which an offline segment is played on repeat when the stream is not available.
++  # With a static source pulled on demand (sourceOnDemand), readers attach at once and start the source;
++  # when the source ends while readers are attached, they keep reading the offline segment and the
++  # source is started again; it is closed after sourceOnDemandCloseAfter once the last reader leaves.
++  # Medias of a source after those of alwaysAvailableTracks (a camera's metadata track, for instance) are ignored.
+   alwaysAvailable: false
+   # Tracks of the default offline segment.
+   alwaysAvailableTracks: []
+-- 
+2.54.0 (Apple Git-157)
+

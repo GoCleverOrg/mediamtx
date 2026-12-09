@@ -1,0 +1,78 @@
+From cde4760816e7037d1af6a9451915fafae145ade2 Mon Sep 17 00:00:00 2001
+From: Vasco Andrade e Silva <vasco@goclever.io>
+Date: Wed, 2 Dec 2026 23:42:33 +0000
+Subject: [PATCH] hls: serve the low-latency playlist's gap segments as empty
+ files
+
+A low-latency muxer starts its playlist with seven EXT-X-GAP segments
+named gap.mp4, which iOS needs. Players that ignore EXT-X-GAP, like
+VLC 3, fetch gap.mp4. The request has no session, so it got 401 and the
+player stopped. It is now answered with an empty video/mp4 body, so the
+player moves on to the first real segment.
+
+---
+ internal/servers/hls/http_server.go |  6 ++++++
+ internal/servers/hls/server_test.go | 30 +++++++++++++++++++++++++++++
+ 2 files changed, 36 insertions(+)
+
+diff --git a/internal/servers/hls/http_server.go b/internal/servers/hls/http_server.go
+index ebe089f..52314d2 100644
+--- a/internal/servers/hls/http_server.go
++++ b/internal/servers/hls/http_server.go
+@@ -195,6 +195,12 @@ func (s *httpServer) onRequest(ctx *gin.Context) {
+ 		contentTyp = index
+ 	}
+ 
++	if contentTyp == segment && fname == "gap.mp4" {
++		ctx.Header("Content-Type", "video/mp4")
++		ctx.Writer.WriteHeader(http.StatusOK)
++		return
++	}
++
+ 	if contentTyp == index {
+ 		creds := &auth.Credentials{}
+ 		creds.FromHTTP(ctx.Request)
+diff --git a/internal/servers/hls/server_test.go b/internal/servers/hls/server_test.go
+index d114316..797e0ff 100644
+--- a/internal/servers/hls/server_test.go
++++ b/internal/servers/hls/server_test.go
+@@ -941,6 +941,36 @@ func TestCredentialsInRequestSkipCookieCheck(t *testing.T) {
+ 	require.Empty(t, res.Header.Get("Location"))
+ }
+ 
++func TestGapSegmentIsEmpty(t *testing.T) {
++	s := &Server{
++		Address:         "127.0.0.1:8888",
++		AlwaysRemux:     true,
++		Variant:         conf.HLSVariant(gohlslib.MuxerVariantLowLatency),
++		SegmentCount:    7,
++		SegmentDuration: conf.Duration(1 * time.Second),
++		PartDuration:    conf.Duration(200 * time.Millisecond),
++		SegmentMaxSize:  50 * 1024 * 1024,
++		ReadTimeout:     conf.Duration(10 * time.Second),
++		WriteTimeout:    conf.Duration(10 * time.Second),
++		PathManager:     &dummyPathManager{},
++		Parent:          test.NilLogger,
++	}
++	err := s.Initialize()
++	require.NoError(t, err)
++	defer s.Close()
++
++	res, err := http.Get("http://127.0.0.1:8888/stream/gap.mp4")
++	require.NoError(t, err)
++	defer res.Body.Close()
++
++	require.Equal(t, http.StatusOK, res.StatusCode)
++	require.Equal(t, "video/mp4", res.Header.Get("Content-Type"))
++
++	byts, err := io.ReadAll(res.Body)
++	require.NoError(t, err)
++	require.Empty(t, byts)
++}
++
+ func TestServerNoSupportedCodecs(t *testing.T) {
+ 	for _, ca := range []string{
+ 		"always remux off",
+-- 
+2.54.0 (Apple Git-157)
+
