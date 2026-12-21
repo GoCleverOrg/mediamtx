@@ -1,5 +1,5 @@
 From 9181f0dcfa45e25bc11c4bd1b9f1bdebf853ae7e Mon Sep 17 00:00:00 2001
-From: Vasco Andrade e Silva <vasco@goclever.io>
+From: vasco <87291+vasco@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 15:04:53 +0000
 Subject: [PATCH] hls: release the path reader as soon as the muxer is closed
 
