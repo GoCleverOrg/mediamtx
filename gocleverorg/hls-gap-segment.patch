@@ -1,5 +1,5 @@
 From cde4760816e7037d1af6a9451915fafae145ade2 Mon Sep 17 00:00:00 2001
-From: Vasco Andrade e Silva <vasco@goclever.io>
+From: vasco <87291+vasco@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 23:42:33 +0000
 Subject: [PATCH] hls: serve the low-latency playlist's gap segments as empty
  files

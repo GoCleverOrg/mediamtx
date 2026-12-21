@@ -1,5 +1,5 @@
 From b66a3180436c6151842b5e8ca33b707a5ffc3171 Mon Sep 17 00:00:00 2001
-From: Vasco Andrade e Silva <vasco@goclever.io>
+From: vasco <87291+vasco@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 19:55:05 +0000
 Subject: [PATCH] path: always-available paths with an on-demand static source
 
